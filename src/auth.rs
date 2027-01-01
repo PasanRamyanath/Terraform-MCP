@@ -1,0 +1,209 @@
+use std::collections::HashSet;
+
+use axum::{
+    extract::Request,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::config::{AppConfig, PermissionMode, Toolset};
+
+/// Per-request effective permission, toolset scope, and optional TFE token passthrough.
+#[derive(Debug, Clone)]
+pub struct RequestContext {
+    pub permission_mode: PermissionMode,
+    pub toolset_filter: Option<HashSet<Toolset>>,
+    pub client_id: String,
+    pub tfe_token_override: Option<String>,
+    pub request_id: String,
+}
+
+impl RequestContext {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            permission_mode: cfg.permission_mode,
+            toolset_filter: None,
+            client_id: "default".to_string(),
+            tfe_token_override: None,
+            request_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    pub fn readonly(_cfg: &AppConfig) -> Self {
+        Self {
+            permission_mode: PermissionMode::Read,
+            toolset_filter: None,
+            client_id: "readonly".to_string(),
+            tfe_token_override: None,
+            request_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    pub fn for_toolset(cfg: &AppConfig, toolset: Toolset) -> Self {
+        let mut set = HashSet::new();
+        set.insert(Toolset::Core);
+        set.insert(toolset);
+        Self {
+            permission_mode: cfg.permission_mode,
+            toolset_filter: Some(set),
+            client_id: format!("toolset:{}", toolset.as_str()),
+            tfe_token_override: None,
+            request_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Task-local request context scoped around every MCP tool invocation.
+    pub static CURRENT_REQUEST_CTX: RequestContext;
+}
+
+/// Resolve effective HCP Terraform / TFE token (per-request passthrough header or server config).
+pub fn effective_tfe_token(cfg: &AppConfig) -> Option<String> {
+    CURRENT_REQUEST_CTX
+        .try_with(|ctx| ctx.tfe_token_override.clone())
+        .ok()
+        .flatten()
+        .or_else(|| cfg.tfe_token.clone())
+}
+
+/// Resolve current correlation request ID.
+pub fn current_request_id() -> String {
+    CURRENT_REQUEST_CTX
+        .try_with(|ctx| ctx.request_id.clone())
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
+}
+
+/// Constant-time SHA-256 comparison preventing timing side-channel attacks on bearer tokens.
+pub fn constant_time_secret_eq(provided: &str, expected: &str) -> bool {
+    let hash_a = Sha256::digest(provided.as_bytes());
+    let hash_b = Sha256::digest(expected.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in hash_a.iter().zip(hash_b.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Extract bearer token from `Authorization: Bearer <token>` or `x-mcp-auth: <token>`.
+pub fn extract_auth_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION)
+        && let Ok(val) = auth.to_str()
+    {
+        let trimmed = val.trim();
+        if trimmed.len() > 7
+            && trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        {
+            let token = trimmed[7..].trim();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    if let Some(custom) = headers.get("x-mcp-auth")
+        && let Ok(val) = custom.to_str()
+    {
+        let token = val.trim();
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// Extract optional per-request TFE token passthrough from `x-tfe-token` or `tfe_token` header.
+pub fn extract_tfe_token_header(headers: &HeaderMap) -> Option<String> {
+    for name in ["x-tfe-token", "tfe_token"] {
+        if let Some(val) = headers.get(name)
+            && let Ok(s) = val.to_str()
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Axum middleware enforcing `MCP_AUTH_SECRET`, rejecting unsafe `TFE_ADDRESS` header overrides,
+/// and emitting RFC 9728 `WWW-Authenticate` on 401 for Google Gemini Web Console custom connectors.
+pub async fn auth_middleware(
+    axum::extract::State(expected_secret): axum::extract::State<Option<String>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // Reject client attempts to override TFE_ADDRESS (SSRF / token exfiltration guard)
+    if req.headers().contains_key("tfe_address") || req.headers().contains_key("x-tfe-address") {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "FORBIDDEN",
+                    "message": "TFE_ADDRESS cannot be overridden by client headers"
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    // Reject tokens in query parameters
+    if let Some(q) = req.uri().query() {
+        let lower = q.to_ascii_lowercase();
+        if lower.contains("tfe_token=") || lower.contains("access_token=") {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "BAD_REQUEST",
+                        "message": "Tokens must not be passed in query parameters"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(expected) = expected_secret
+        && req.method() != axum::http::Method::OPTIONS
+    {
+        match extract_auth_token(req.headers()) {
+            Some(provided) if constant_time_secret_eq(provided, &expected) => {}
+            _ => {
+                let mut resp = (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({
+                        "ok": false,
+                        "error": {
+                            "code": "UNAUTHORIZED",
+                            "message": "Missing or invalid Bearer token / x-mcp-auth header",
+                            "hint": "Provide Authorization: Bearer <MCP_AUTH_SECRET> or x-mcp-auth header."
+                        }
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static(
+                        "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\"",
+                    ),
+                );
+                return resp;
+            }
+        }
+    }
+
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut resp = next.run(req).await;
+    if let Ok(hv) = HeaderValue::from_str(&request_id) {
+        resp.headers_mut().insert("x-request-id", hv);
+    }
+    resp
+}

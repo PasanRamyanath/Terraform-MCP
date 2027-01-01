@@ -1,0 +1,62 @@
+[package]
+name = "terraform-mcp-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Comprehensive Terraform & Terragrunt MCP Server in Rust (Registry, HCP Terraform/TFE, Local CLI, HCL Analysis, Security & Cost Scanners) over stdio and Streamable HTTP for Google Gemini Web Console."
+license = "MIT"
+repository = "https://github.com/PasanRamyanath/Terraform-MCP"
+keywords = ["terraform", "terragrunt", "mcp", "model-context-protocol", "iac"]
+categories = ["command-line-utilities", "development-tools", "web-programming"]
+
+[[bin]]
+name = "terraform-mcp-rs"
+path = "src/main.rs"
+
+[dependencies]
+# Official Rust MCP SDK (stdio + Streamable HTTP, MCP 2026-07-28 & legacy sessions)
+rmcp = { version = "3.13.0", features = [
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
+    "transport-streamable-http-server-session",
+] }
+
+# Async runtime & HTTP server/client
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = "0.7"
+axum = { version = "0.8", features = ["json", "macros"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "rustls",
+    "gzip",
+] }
+
+# Serialization, crypto, concurrency & utilities
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dashmap = "6.1"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+regex = "1.11"
+url = "2.5"
+urlencoding = "2.1"
+clap = { version = "4.5", features = ["derive", "env"] }
+dotenvy = "0.15"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+tempfile = "3.14"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
