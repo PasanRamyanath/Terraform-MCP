@@ -134,19 +134,28 @@ pub fn build_dependency_graph(code: &str) -> Value {
         .collect();
 
     let mut edges = Vec::new();
-    let blocks: Vec<&str> = code.split("\nresource ").collect();
-    for (idx, block) in blocks.iter().enumerate() {
-        let prefix = if idx == 0 {
-            block.to_string()
-        } else {
-            format!("resource {block}")
-        };
-        if let Some(cap) = RESOURCE_RE.captures(&prefix) {
-            let from = format!("{}.{}", &cap[1], &cap[2]);
-            for target in &nodes {
-                if target != &from && prefix.contains(target.as_str()) {
-                    edges.push(json!({ "from": from, "to": target }));
+    for cap in RESOURCE_RE.captures_iter(code) {
+        let from = format!("{}.{}", &cap[1], &cap[2]);
+        let start = cap.get(0).map_or(0, |m| m.end());
+        let mut depth: i32 = 1;
+        let mut end = code.len();
+        for (offset, ch) in code[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + offset;
+                        break;
+                    }
                 }
+                _ => {}
+            }
+        }
+        let body = &code[start..end];
+        for target in &nodes {
+            if target != &from && body.contains(target.as_str()) {
+                edges.push(json!({ "from": from, "to": target }));
             }
         }
     }
@@ -418,13 +427,7 @@ pub fn inspect_local_project(root: &Path) -> Value {
         }
     }
 
-    walk(
-        root,
-        0,
-        &mut tf_files,
-        &mut entrypoints,
-        &mut has_lockfile,
-    );
+    walk(root, 0, &mut tf_files, &mut entrypoints, &mut has_lockfile);
 
     json!({
         "root": root.display().to_string(),
