@@ -8,23 +8,39 @@ use crate::error::{AppResult, McpAppError};
 
 static AWS_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(AKIA|ASIA)[0-9A-Z]{16}").expect("valid regex"));
-static SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(password|secret|token|api_key|private_key)\s*[:=]\s*["']?([^\s"',}]+)["']?"#)
+static GITHUB_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").expect("valid regex")
+});
+static PEM_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
         .expect("valid regex")
+});
+static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+        .expect("valid regex")
+});
+static SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(password|passwd|secret|token|api_key|private_key|access_key|client_secret|connection_string)\s*[:=]\s*["']?([^\s"',}]+)["']?"#,
+    )
+    .expect("valid regex")
 });
 static BEARER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*").expect("valid regex"));
 
-/// Redact likely secrets, tokens, and credentials from text output before returning to LLMs.
+/// Multi-layer redaction of likely secrets, tokens, keys, and credentials before returning to LLMs.
 pub fn redact_secrets(input: &str) -> String {
-    let s = AWS_KEY_RE.replace_all(input, "[REDACTED_AWS_KEY]");
+    let s = PEM_KEY_RE.replace_all(input, "[REDACTED_PRIVATE_KEY]");
+    let s = AWS_KEY_RE.replace_all(&s, "[REDACTED_AWS_KEY]");
+    let s = GITHUB_TOKEN_RE.replace_all(&s, "[REDACTED_GITHUB_TOKEN]");
+    let s = JWT_RE.replace_all(&s, "[REDACTED_JWT]");
     let s = BEARER_RE.replace_all(&s, "Bearer [REDACTED]");
     SECRET_ASSIGN_RE
         .replace_all(&s, "$1=[REDACTED]")
         .into_owned()
 }
 
-/// Recursively redact sensitive fields from JSON objects (e.g., Terraform outputs / state).
+/// Recursively redact sensitive fields from JSON objects (e.g., Terraform outputs / state / plans).
 pub fn redact_json_value(val: &mut Value) {
     match val {
         Value::Object(map) => {
@@ -33,14 +49,57 @@ pub fn redact_json_value(val: &mut Value) {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if is_marked_sensitive && map.contains_key("value") {
-                map.insert("value".to_string(), Value::String("[REDACTED_SENSITIVE]".to_string()));
+                map.insert(
+                    "value".to_string(),
+                    Value::String("[REDACTED_SENSITIVE]".to_string()),
+                );
             }
+            // Redact attributes marked in Terraform state/plan `sensitive_values`
+            let sensitive_keys: Vec<String> = map
+                .get("sensitive_values")
+                .and_then(Value::as_object)
+                .map(|sv| {
+                    sv.iter()
+                        .filter_map(|(k, v)| {
+                            if v.as_bool() == Some(true) {
+                                Some(k.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for key in &sensitive_keys {
+                if let Some(attrs) = map.get_mut("attributes").and_then(Value::as_object_mut)
+                    && attrs.contains_key(key)
+                {
+                    attrs.insert(
+                        key.clone(),
+                        Value::String("[REDACTED_SENSITIVE]".to_string()),
+                    );
+                }
+                if let Some(vals) = map.get_mut("values").and_then(Value::as_object_mut)
+                    && vals.contains_key(key)
+                {
+                    vals.insert(
+                        key.clone(),
+                        Value::String("[REDACTED_SENSITIVE]".to_string()),
+                    );
+                }
+            }
+
             for (k, v) in map.iter_mut() {
                 let lower = k.to_ascii_lowercase();
                 if lower.contains("token")
                     || lower.contains("secret")
                     || lower.contains("password")
+                    || lower.contains("passwd")
                     || lower.contains("private_key")
+                    || lower.contains("connection_string")
+                    || lower.contains("kubeconfig")
+                    || lower == "key_material"
                 {
                     if matches!(v, Value::String(s) if !s.is_empty()) {
                         *v = Value::String("[REDACTED]".to_string());
@@ -55,10 +114,15 @@ pub fn redact_json_value(val: &mut Value) {
                 redact_json_value(item);
             }
         }
-        Value::String(s) => {
-            if s.contains("AKIA") || s.contains("Bearer ") {
-                *s = redact_secrets(s);
-            }
+        Value::String(s)
+            if s.contains("AKIA")
+                || s.contains("ASIA")
+                || s.contains("Bearer ")
+                || s.contains("PRIVATE KEY")
+                || s.contains("ghp_")
+                || s.contains("eyJ") =>
+        {
+            *s = redact_secrets(s);
         }
         _ => {}
     }

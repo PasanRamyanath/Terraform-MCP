@@ -74,7 +74,7 @@ impl Toolset {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "core" => Some(Self::Core),
-            "registry" => Some(Self::Registry),
+            "registry" | "opentofu" => Some(Self::Registry),
             "registry-private" | "registry_private" => Some(Self::RegistryPrivate),
             "cloud-admin" | "cloud_admin" | "admin" => Some(Self::CloudAdmin),
             "cloud-workspaces" | "cloud_workspaces" | "workspaces" => Some(Self::CloudWorkspaces),
@@ -85,7 +85,7 @@ impl Toolset {
             "local-cli" | "local_cli" | "local" | "terraform" => Some(Self::LocalCli),
             "local-state" | "local_state" | "state" => Some(Self::LocalState),
             "terragrunt" => Some(Self::Terragrunt),
-            "analysis" => Some(Self::Analysis),
+            "analysis" | "hcl" | "plan" => Some(Self::Analysis),
             "security" | "scanners" => Some(Self::Security),
             "cost" | "infracost" => Some(Self::Cost),
             "guidance" | "docs" | "best-practices" => Some(Self::Guidance),
@@ -116,22 +116,46 @@ impl Toolset {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Core => "Server metadata, dynamic toolsets, tool search, and workflow guides",
-            Self::Registry => "Public Terraform Registry providers, docs, modules, and policies",
+            Self::Core => "Server metadata, dynamic toolsets, tool search, and metrics",
+            Self::Registry => {
+                "Public Terraform Registry, OpenTofu Registry, and AWS/Azure/GCP provider & module docs"
+            }
             Self::RegistryPrivate => "HCP Terraform / TFE private registry modules and providers",
-            Self::CloudAdmin => "HCP Terraform / TFE identity, orgs, explorer, projects, and teams",
-            Self::CloudWorkspaces => "HCP Terraform / TFE workspace lifecycle, locking, and resources",
-            Self::CloudRuns => "HCP Terraform / TFE runs, plans, logs, applies, and Sentinel mocks",
-            Self::CloudVariables => "HCP Terraform / TFE workspace variables and variable sets",
-            Self::CloudGovernance => "HCP Terraform / TFE tags, policy sets, stacks, and state versions",
+            Self::CloudAdmin => {
+                "HCP Terraform / TFE identity, orgs, entitlements, explorer, projects, and teams"
+            }
+            Self::CloudWorkspaces => {
+                "HCP Terraform / TFE workspace lifecycle, locking, no-code, and resources"
+            }
+            Self::CloudRuns => {
+                "HCP Terraform / TFE runs, plans, logs, applies, cost estimates, health assessments, and Sentinel mocks"
+            }
+            Self::CloudVariables => {
+                "HCP Terraform / TFE workspace variables and variable sets (incl. project assignment)"
+            }
+            Self::CloudGovernance => {
+                "HCP Terraform / TFE tags, policy sets, stacks, state versions, and state outputs"
+            }
             Self::CloudSearch => "HCP Terraform no-code resource search and import preparation",
-            Self::LocalCli => "Local Terraform CLI init, validate, fmt, plan, apply, destroy, graph",
-            Self::LocalState => "Local state inspection, drift detection, workspaces, import, taint",
-            Self::Terragrunt => "Terragrunt CLI plan, apply, validate, hclfmt, and run-all workflows",
-            Self::Analysis => "Pure-Rust HCL code analysis, module health, dependency graph, state review",
-            Self::Security => "tflint, checkov, trivy, kics runners, hardening, and compliance reports",
-            Self::Cost => "Infracost breakdown runner and cost optimization reporting",
-            Self::Guidance => "Best practices, module doc generation, architecture, and CI test strategy",
+            Self::LocalCli => {
+                "Local Terraform CLI init, validate, fmt, plan/saved-plans, apply, destroy, schema, and lockfile"
+            }
+            Self::LocalState => {
+                "Local state inspection, drift detection, workspaces, import, mv, rm, and taint"
+            }
+            Self::Terragrunt => {
+                "Terragrunt CLI workflows, HCL config templates, 1.0 validator, docs search, and error diagnostics"
+            }
+            Self::Analysis => {
+                "Pure-Rust HCL analysis, plan risk scoring, 19+ policy rules, blast radius, dependency graphs, and HCL codegen"
+            }
+            Self::Security => {
+                "tflint, checkov, trivy, kics, conftest runners, built-in scanner, hardening, and compliance reports"
+            }
+            Self::Cost => "Infracost breakdown/diff runner and cost optimization reporting",
+            Self::Guidance => {
+                "Terraform/OpenTofu/Terragrunt best practices, architecture, and CI testing strategy"
+            }
         }
     }
 }
@@ -145,13 +169,16 @@ pub struct AppConfig {
     pub auth_secret: Option<String>,
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
+    pub legacy_session_mode: bool,
     pub permission_mode: PermissionMode,
+    pub request_timeout_secs: u64,
     pub tool_timeout_secs: u64,
     pub command_timeout_secs: u64,
     pub disabled_tools: HashSet<String>,
 
-    // Public Registry
+    // Public Registries
     pub registry_url: String,
+    pub opentofu_registry_url: String,
 
     // HCP Terraform / TFE
     pub tfe_address: String,
@@ -193,11 +220,18 @@ impl AppConfig {
 
         let allowed_hosts = env_csv("MCP_ALLOWED_HOSTS");
         let allowed_origins = env_csv("MCP_ALLOWED_ORIGINS");
+        let legacy_session_mode = env_bool("MCP_LEGACY_SESSION_MODE", true);
 
         let permission_mode = std::env::var("MCP_PERMISSION_MODE")
             .ok()
             .and_then(|v| PermissionMode::parse(&v))
             .unwrap_or(PermissionMode::Write);
+
+        let request_timeout_secs = std::env::var("MCP_REQUEST_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(24)
+            .clamp(5, 28);
 
         let tool_timeout_secs = std::env::var("MCP_TOOL_TIMEOUT_SECS")
             .ok()
@@ -215,6 +249,11 @@ impl AppConfig {
 
         let registry_url = env_non_empty("TERRAFORM_REGISTRY_URL")
             .unwrap_or_else(|| "https://registry.terraform.io".to_string())
+            .trim_end_matches('/')
+            .to_string();
+
+        let opentofu_registry_url = env_non_empty("OPENTOFU_REGISTRY_URL")
+            .unwrap_or_else(|| "https://api.opentofu.org".to_string())
             .trim_end_matches('/')
             .to_string();
 
@@ -266,11 +305,14 @@ impl AppConfig {
             auth_secret,
             allowed_hosts,
             allowed_origins,
+            legacy_session_mode,
             permission_mode,
+            request_timeout_secs,
             tool_timeout_secs,
             command_timeout_secs,
             disabled_tools,
             registry_url,
+            opentofu_registry_url,
             tfe_address,
             tfe_token,
             tfe_skip_tls_verify,

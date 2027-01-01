@@ -56,11 +56,7 @@ impl RegistryClient {
         namespace: &str,
         name: &str,
     ) -> AppResult<Value> {
-        let path = format!(
-            "/v1/providers/{}/{}",
-            encode(namespace),
-            encode(name)
-        );
+        let path = format!("/v1/providers/{}/{}", encode(namespace), encode(name));
         let data = self.get_json(&path, "get_latest_provider_version").await?;
         Ok(json!({
             "namespace": namespace,
