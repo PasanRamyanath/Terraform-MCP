@@ -131,7 +131,9 @@ impl TfeClient {
             Ok(r) => r,
             Err(e) => {
                 self.record_failure();
-                return Err(McpAppError::Unavailable(format!("{ctx} network error: {e}")));
+                return Err(McpAppError::Unavailable(format!(
+                    "{ctx} network error: {e}"
+                )));
             }
         };
 
@@ -532,7 +534,11 @@ impl TfeClient {
         .await
     }
 
-    pub async fn lock_workspace(&self, workspace_id: &str, reason: Option<&str>) -> AppResult<Value> {
+    pub async fn lock_workspace(
+        &self,
+        workspace_id: &str,
+        reason: Option<&str>,
+    ) -> AppResult<Value> {
         let body = json!({ "reason": reason.unwrap_or("Locked via terraform-mcp-rs") });
         self.request(
             Method::POST,
@@ -643,7 +649,13 @@ impl TfeClient {
         comment: Option<&str>,
     ) -> AppResult<Value> {
         self.require_tf_operations("action_run")?;
-        let allowed = ["apply", "discard", "cancel", "force-cancel", "force-execute"];
+        let allowed = [
+            "apply",
+            "discard",
+            "cancel",
+            "force-cancel",
+            "force-execute",
+        ];
         if !allowed.contains(&action) {
             return Err(McpAppError::InvalidParams(format!(
                 "Invalid run action '{action}'; expected one of: {}",
@@ -722,6 +734,7 @@ impl TfeClient {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_workspace_var(
         &self,
         workspace_id: &str,
